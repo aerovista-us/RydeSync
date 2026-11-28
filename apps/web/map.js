@@ -35,6 +35,7 @@ export class CrewMap {
     this.drag = null;
     this.pointers = new Map();
     this.pinch = null;
+    this.tileImages = new Map();
     this.#build();
     this.#bind();
     this.resizeObserver = new ResizeObserver(() => this.render());
@@ -112,6 +113,10 @@ export class CrewMap {
   }
 
   setConfig(config = {}) {
+    if (config.tileUrlTemplate !== undefined && config.tileUrlTemplate !== this.config.tileUrlTemplate) {
+      this.tilesEl.replaceChildren();
+      this.tileImages.clear();
+    }
     Object.assign(this.config, config);
     this.render();
   }
@@ -180,7 +185,8 @@ export class CrewMap {
 
   #renderTiles(left, top, width, height) {
     if (!this.config.tileUrlTemplate) {
-      this.tilesEl.innerHTML = '';
+      this.tilesEl.replaceChildren();
+      this.tileImages.clear();
       this.el.classList.add('map-no-tiles');
       return;
     }
@@ -190,16 +196,36 @@ export class CrewMap {
     const maxX = Math.floor((left + width) / TILE_SIZE);
     const minY = Math.max(0, Math.floor(top / TILE_SIZE));
     const maxY = Math.min(count - 1, Math.floor((top + height) / TILE_SIZE));
-    const nodes = [];
+    const visible = new Set();
     for (let y = minY; y <= maxY; y += 1) {
       for (let x = minX; x <= maxX; x += 1) {
-        const wrappedX = ((x % count) + count) % count;
+        const key = `${this.zoom}/${x}/${y}`;
+        visible.add(key);
+        let tile = this.tileImages.get(key);
+        if (!tile) {
+          const wrappedX = ((x % count) + count) % count;
+          tile = document.createElement('img');
+          tile.alt = '';
+          tile.draggable = false;
+          // Only the HTTPS site origin is disclosed to the OSM tile provider.
+          // A valid Referer is required by its usage policy; room URLs stay private.
+          tile.referrerPolicy = 'strict-origin-when-cross-origin';
+          tile.src = tileUrl(this.config.tileUrlTemplate, this.zoom, wrappedX, y);
+          this.tilesEl.appendChild(tile);
+          this.tileImages.set(key, tile);
+        }
         const px = x * TILE_SIZE - left;
         const py = y * TILE_SIZE - top;
-        nodes.push(`<img draggable="false" alt="" src="${escapeHtml(tileUrl(this.config.tileUrlTemplate, this.zoom, wrappedX, y))}" style="transform:translate(${Math.round(px)}px,${Math.round(py)}px)" />`);
+        tile.style.transform = `translate(${Math.round(px)}px,${Math.round(py)}px)`;
       }
     }
-    this.tilesEl.innerHTML = nodes.join('');
+    // Preserve visible <img> nodes across map/rider updates: no repeated
+    // downloads and no flicker caused by re-creating the entire tile grid.
+    for (const [key, tile] of this.tileImages) {
+      if (visible.has(key)) continue;
+      tile.remove();
+      this.tileImages.delete(key);
+    }
   }
 
   #renderLocations(left, top) {

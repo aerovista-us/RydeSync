@@ -97,8 +97,10 @@ test('public responses carry baseline browser security and permission headers', 
   try {
     const response = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
-    assert.equal(response.headers.get('referrer-policy'), 'same-origin');
+    assert.equal(response.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
     assert.equal(response.headers.get('permissions-policy'), 'geolocation=(self), microphone=(self), camera=()');
+    const authResponse = await fetch(`http://127.0.0.1:${port}/auth/login`, { redirect: 'manual' });
+    assert.equal(authResponse.headers.get('referrer-policy'), 'no-referrer');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
