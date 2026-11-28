@@ -310,7 +310,7 @@ export function createApp(config = loadConfig(), { rooms = null } = {}) {
 
   const server = http.createServer(async (req, res) => {
     res.setHeader('x-content-type-options', 'nosniff');
-    res.setHeader('referrer-policy', 'same-origin');
+    res.setHeader('referrer-policy', 'strict-origin-when-cross-origin');
     res.setHeader('permissions-policy', 'geolocation=(self), microphone=(self), camera=()');
     let requestUrl;
     try {

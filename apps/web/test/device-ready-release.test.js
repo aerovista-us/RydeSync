@@ -7,7 +7,7 @@ const readApi = (name) => fs.readFile(new URL(`../../api/lib/${name}`, import.me
 
 test('release bootstrap provides deterministic clean reload and stale-release detection', async () => {
   const boot = await readWeb('release-bootstrap.js');
-  assert.match(boot, /RELEASE_ID = '2026-09-22\.1'/);
+  assert.match(boot, /RELEASE_ID = '2026-11-28\.1'/);
   assert.match(boot, /CLEAN_PARAM = '_ryde_clean'/);
   assert.match(boot, /registration\.unregister\(\)/);
   assert.match(boot, /key\.startsWith\('rydesync-shell-'\)/);
@@ -87,6 +87,6 @@ test('shared playback defaults favor tighter synchronization without removing en
 
 test('service worker cache advances with the device-setup UX release', async () => {
   const sw = await readWeb('sw.js');
-  assert.match(sw, /rydesync-shell-2026-09-22-1/);
+  assert.match(sw, /rydesync-shell-2026-11-28-1/);
   assert.doesNotMatch(sw, /release-bootstrap\.js[',]/);
 });
