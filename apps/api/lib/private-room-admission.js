@@ -7,7 +7,7 @@ export function createPrivateRoomAdmission({lookupGrant,lookupMember,issueToken,
  const enabled=typeof lookupGrant==='function'&&typeof lookupMember==='function'&&typeof issueToken==='function';
  async function admission({principal,experienceId,roomId}){
   if(!enabled)deny(503,'private_admission_unavailable');
-  if(principal?.authenticated!==true||principal.authState!=='verified'||!id(principal.identityId))deny(401,'identity_required');
+  if(principal?.authenticated!==true||!['verified','gateway_session'].includes(principal.authState)||!id(principal.identityId))deny(401,'identity_required');
   if(!id(experienceId)||!id(roomId))deny(400,'invalid_room_reference');
   const identityId=principal.identityId;
   const valid=g=>g?.allowed===true&&g.appId==='rydesync'&&g.experienceId===experienceId&&g.roomId===roomId&&g.identityId===identityId&&roles.has(g.role)&&id(g.grantId)&&g.revoked!==true&&Number.isSafeInteger(g.expiresAt)&&g.expiresAt>now();
