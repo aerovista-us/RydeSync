@@ -11,6 +11,7 @@ import {createPrivateGrantClient} from './lib/private-grant-client.js';
 import {issueRoomToken,verifyRoomToken} from './lib/room-token.js';
 import {issueTurnIceServers} from './lib/turn-credentials.js';
 import {RealtimeHub} from './lib/realtime.js';
+import {serviceAuth,serviceOrigin} from './lib/commlink-service-auth.js';
 
 const valid=x=>typeof x==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(x);
 const err=(status,code)=>{throw new HttpError(status,code,code.replaceAll('_',' '))};
@@ -19,7 +20,7 @@ const HTML='<!doctype html><html lang="en"><meta charset="utf-8"><meta name="vie
 
 // Separate process/profile only. No public room creation, join, map, music or invite
 // endpoints. Caller must use a dedicated room-token secret and a registered origin.
-export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bridge,now=()=>Date.now()}={}){
+export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bridge,commlink,now=()=>Date.now()}={}){
  if(config.identity?.appId!=='rydesync'||typeof config.roomTokenSecret!=='string'||config.roomTokenSecret.length<32||
     !spec||!valid(spec.experienceId)||!valid(spec.roomId)||!Array.isArray(spec.members)||spec.members.length<2||spec.members.length>12||
     !Number.isSafeInteger(spec.expiresAt)||spec.expiresAt<=now()||!assetsRoot)throw Error('Explicit isolated private pilot configuration required');
@@ -27,6 +28,15 @@ export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bri
  const origin=new URL(config.publicBaseUrl).origin;
  if(!origin.startsWith('https://')&&!/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(origin))throw Error('HTTPS required');
  const authority=lookupGrant||createPrivateGrantClient(bridge);
+ const shell=commlink?.enabled===true?(()=>{
+  if(commlink.secret===config.roomTokenSecret||commlink.secret===bridge?.secret||commlink.secret===config.identity.serviceSecret)throw Error('Distinct CommLink service credential required');
+  const auth=serviceAuth(commlink.secret,{now}),base=serviceOrigin(commlink.messengerOrigin,{loopback:true});
+  return {auth,check:scope=>auth.post(base,'/internal/commlink/check','provider-to-messenger/check',scope)};
+ })():null;
+ const shellScope=r=>({binding:r.binding,experienceId:spec.experienceId,identityId:r.identityId,roomId:spec.roomId});
+ const scopeValid=x=>x&&Object.keys(x).sort().join(',')==='binding,experienceId,identityId,roomId'&&Object.values(x).every(valid)&&x.experienceId===spec.experienceId&&x.roomId===spec.roomId;
+ async function shellLive(scope){const g=await shell.check(scope);return g?.allowed===true&&Number.isSafeInteger(g.expiresAt)&&g.expiresAt>now()?g:null}
+
  const members=new Map(),byIdentity=new Map();
  for(const entry of spec.members){
   if(!valid(entry.identityId)||byIdentity.has(entry.identityId)||!['host','rider'].includes(entry.role))throw Error('Invalid pilot cohort');
@@ -68,8 +78,8 @@ export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bri
   const start=now();
   r.pending=(async()=>{
    try{
-    const [i,g]=await Promise.all([describeGatewaySession(r.upstreamToken,cfg,r.identityId),authority(query(r.identityId))]);
-    if(r.revoked||r.expiresAt<=now()||byMember.get(r.memberId)!==r||!['founder','admin','staff'].includes(i.avccRole)||!grantValid(g,r.identityId)||g.grantId!==r.grantId){forget(r);return false}
+    const [i,g]=await Promise.all([r.binding?shellLive(shellScope(r)):describeGatewaySession(r.upstreamToken,cfg,r.identityId),authority(query(r.identityId))]);
+    if(r.revoked||r.expiresAt<=now()||byMember.get(r.memberId)!==r||!(r.binding?i&&i.expiresAt>=r.expiresAt:['founder','admin','staff'].includes(i?.avccRole))||!grantValid(g,r.identityId)||g.grantId!==r.grantId){forget(r);return false}
     r.checkedUntil=start+1000;return true;
    }catch{forget(r);return false}
   })();
@@ -81,9 +91,15 @@ export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bri
  },issueToken:p=>issueRoomToken(p,cfg.roomTokenSecret,now()),now});
  const privateAccess={check:verifyReceipt,async claim({token,roomId,request}){
   let c;try{c=verifyRoomToken(token,cfg.roomTokenSecret,now())}catch{return null}
-  const r=receipts.get(c.jti),session=browserSessionFromRequest(request,cfg,now());
-  if(!r||r.claimed||r.revoked||c.room_id!==roomId||r.memberId!==c.member_id||r.identityId!==c.identity_id||
-     !session||session.upstreamToken!==r.upstreamToken||session.principal.identityId!==r.identityId)return null;
+  const r=receipts.get(c.jti);
+  if(!r||r.claimed||r.revoked||c.room_id!==roomId||r.memberId!==c.member_id||r.identityId!==c.identity_id)return null;
+  if(r.binding){
+   const h=request.headers,scope=shellScope(r);
+   if(!shell||h.cookie||h['x-avcl-binding']!==r.binding||h['x-avcl-experience']!==scope.experienceId||h['x-avcl-identity']!==scope.identityId||!shell.auth.verify('messenger-to-provider/upgrade',JSON.stringify({...scope,key:h['sec-websocket-key']}),h))return null;
+  }else{
+   const session=browserSessionFromRequest(request,cfg,now());
+   if(!session||session.upstreamToken!==r.upstreamToken||session.principal.identityId!==r.identityId)return null;
+  }
   r.checkedUntil=0;if(!await verifyReceipt(r)||r.claimed)return null;r.claimed=true;return r;
  }};
  const sameOrigin=req=>{if(req.headers.origin!==origin)err(403,'invalid_origin')};
@@ -111,6 +127,26 @@ export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bri
     const back=new URL('https://messenger.aerocoreos.com/');back.searchParams.set('conversation',grant.returnConversationId);
     return json(res,200,{title:room.name,role:grant.role,returnUrl:back.href});
    }
+   if(req.method==='POST'&&req.url==='/internal/commlink/admit'){
+    if(!shell)err(404,'not_found');
+    const parts=[];let bytes=0;for await(const c of req){bytes+=c.length;if(bytes>4096)err(413,'invalid_admission');parts.push(c)}
+    const raw=Buffer.concat(parts).toString('utf8');
+    if(!shell.auth.verify('messenger-to-provider/admit',raw,req.headers))err(403,'service_denied');
+    let x;try{x=JSON.parse(raw)}catch{err(400,'invalid_admission')}
+    if(!scopeValid(x)||!byIdentity.has(x.identityId))err(403,'room_scope_denied');
+    const first=await shellLive(x),grant=await authority(query(x.identityId));
+    if(!first||!grantValid(grant,x.identityId))err(403,'room_grant_required');
+    const result=await admission.admit({principal:{identityId:x.identityId,authenticated:true,authState:'verified'},experienceId:x.experienceId,roomId:x.roomId});
+    const fresh=await shellLive(x),g=await authority(query(x.identityId));
+    if(!fresh||!grantValid(g,x.identityId)||g.grantId!==grant.grantId)err(403,'grant_changed');
+    const c=verifyRoomToken(result.token,cfg.roomTokenSecret,now()),expiresAt=Math.min(result.expiresAt,c.exp*1000,fresh.expiresAt,g.expiresAt);
+    if(expiresAt<=now())err(403,'grant_expired');
+    prune();forget(byMember.get(result.memberId));
+    const receipt={jti:c.jti,binding:x.binding,memberId:result.memberId,identityId:x.identityId,grantId:g.grantId,expiresAt,checkedUntil:0,claimed:false,revoked:false};
+    receipts.set(c.jti,receipt);byMember.set(result.memberId,receipt);
+    const ice=issueTurnIceServers({roomId:room.id,memberId:result.memberId,roomExpiresAt:expiresAt},cfg);
+    return json(res,200,{...result,expiresAt,iceServers:ice.iceServers});
+   }
    if(req.method==='POST'&&url.pathname==='/v1/private/admit'){
     sameOrigin(req);const x=await readJson(req,{limitBytes:1024});
     if(!x||Object.keys(x).join(',')!=='experienceId')err(400,'invalid_admission');
@@ -135,7 +171,15 @@ export function createPrivatePilotServer(config,{spec,assetsRoot,lookupGrant,bri
    return json(res,status,{error:{code:status===503?'authority_unavailable':e.code||'request_rejected'}});
   }
  });
+ const sockets=new Set();
+ server.on('connection',socket=>{sockets.add(socket);socket.once('close',()=>sockets.delete(socket))});
  const hub=new RealtimeHub({server,rooms,config:cfg,privateAccess,now});
- server.shutdown=async()=>{for(const r of receipts.values())forget(r);hub.shutdown();await new Promise(r=>server.close(r))};
+ server.shutdown=async()=>{
+  for(const r of receipts.values())forget(r);hub.shutdown();
+  // Include unauthenticated upgrades, not just admitted hub connections.
+  const closed=new Promise(resolve=>server.close(resolve));
+  for(const socket of sockets)socket.destroy();
+  await closed;
+ };
  return server;
 }

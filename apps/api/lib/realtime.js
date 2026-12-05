@@ -174,11 +174,15 @@ export class RealtimeHub {
     authTimer.unref?.();
 
     ws.on('pong', () => { pending.alive = true; });
-    let chain=Promise.resolve(),queued=0;
+    let chain=Promise.resolve(),queued=0,queuedBytes=0;
     ws.on('message', (text) => {
       if(!this.privateAccess){this.#message(pending, room, text, authTimer).catch(() => ws.close(1013, 'Room storage unavailable; reconnect after recovery'));return}
-      if(++queued>32){this.#denyPrivate(pending);return}
-      chain=chain.then(async()=>{if(!pending.closed)await this.#message(pending,room,text,authTimer,req)}).catch(()=>this.#denyPrivate(pending)).finally(()=>queued--);
+      // ICE gathering can legitimately burst dozens of small messages before an
+      // asynchronous authority check finishes. Keep both count and memory bounded.
+      const bytes=Buffer.byteLength(text);
+      if(queued>=128||queuedBytes+bytes>524288){this.#denyPrivate(pending);return}
+      queued++;queuedBytes+=bytes;
+      chain=chain.then(async()=>{if(!pending.closed)await this.#message(pending,room,text,authTimer,req)}).catch(()=>this.#denyPrivate(pending)).finally(()=>{queued--;queuedBytes-=bytes});
     });
     ws.on('close', () => {
       pending.closed=true;
