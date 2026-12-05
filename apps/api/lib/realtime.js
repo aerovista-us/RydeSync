@@ -40,13 +40,16 @@ function publicLocation(memberId, location) {
 }
 
 export class RealtimeHub {
-  constructor({ server, rooms, config, now = () => Date.now() }) {
+  constructor({ server, rooms, config, now = () => Date.now(), privateAccess = null }) {
     this.server = server;
     this.rooms = rooms;
     this.config = config;
     this.now = now;
     this.roomStates = new Map();
     this.leaseRoomIds = new Set(config.voice?.leaseRoomIds || []);
+    this.privateAccess=privateAccess;
+    this.privateTimer=privateAccess?setInterval(()=>this.#sweepPrivateAccess(),1000):null;
+    this.privateTimer?.unref?.();
 
     server.on('upgrade', (req, socket, head) => this.#upgrade(req, socket, head));
     this.heartbeat = setInterval(() => this.#heartbeat(), config.realtime.heartbeatMs);
@@ -59,6 +62,7 @@ export class RealtimeHub {
       clearInterval(this.heartbeat);
       clearInterval(this.playbackTimer);
       clearInterval(this.voiceLeaseTimer);
+      clearInterval(this.privateTimer);
     });
   }
 
@@ -140,6 +144,7 @@ export class RealtimeHub {
       return;
     }
 
+    if(this.privateAccess&&(req.headers.origin!==new URL(this.config.publicBaseUrl).origin||url.searchParams.size!==1)){socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');socket.end();return}
     const roomRef = String(url.searchParams.get('room') || '').trim();
     if (!roomRef) {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
@@ -160,7 +165,7 @@ export class RealtimeHub {
 
     const pending = {
       id: crypto.randomUUID(), ws, roomId: room.id, memberId: null,
-      role: null, authenticated: false, alive: true, replacing: false
+      role: null, authenticated: false, alive: true, replacing: false, closed:false
     };
 
     const authTimer = setTimeout(() => {
@@ -169,16 +174,24 @@ export class RealtimeHub {
     authTimer.unref?.();
 
     ws.on('pong', () => { pending.alive = true; });
+    let chain=Promise.resolve(),queued=0,queuedBytes=0;
     ws.on('message', (text) => {
-      this.#message(pending, room, text, authTimer).catch(() => ws.close(1013, 'Room storage unavailable; reconnect after recovery'));
+      if(!this.privateAccess){this.#message(pending, room, text, authTimer).catch(() => ws.close(1013, 'Room storage unavailable; reconnect after recovery'));return}
+      // ICE gathering can legitimately burst dozens of small messages before an
+      // asynchronous authority check finishes. Keep both count and memory bounded.
+      const bytes=Buffer.byteLength(text);
+      if(queued>=128||queuedBytes+bytes>524288){this.#denyPrivate(pending);return}
+      queued++;queuedBytes+=bytes;
+      chain=chain.then(async()=>{if(!pending.closed)await this.#message(pending,room,text,authTimer,req)}).catch(()=>this.#denyPrivate(pending)).finally(()=>{queued--;queuedBytes-=bytes});
     });
     ws.on('close', () => {
+      pending.closed=true;
       clearTimeout(authTimer);
       this.#disconnect(pending);
     });
   }
 
-  async #message(connection, room, text, authTimer) {
+  async #message(connection, room, text, authTimer, upgradeRequest) {
     this.rooms.assertReady?.();
     try { this.rooms.resolve(room.id); }
     catch (error) {
@@ -196,10 +209,20 @@ export class RealtimeHub {
         connection.ws.close(CLOSE.AUTH_FAILED, 'Authenticate before sending room events');
         return;
       }
+      if(this.privateAccess){
+        connection.privateReceipt=await this.privateAccess.claim({token:message.token,roomId:room.id,request:upgradeRequest});
+        if(!connection.privateReceipt||connection.closed){this.#denyPrivate(connection);return}
+      }
       this.#authenticate(connection, room, message, authTimer);
       return;
     }
 
+    if(this.privateAccess){
+      if(!await this.privateAccess.check(connection.privateReceipt)||connection.closed){this.#denyPrivate(connection);return}
+      if(!['presence.ping','room.state.get','voice.join','voice.leave','voice.signal','voice.talk.start','voice.talk.stop','voice.talk.renew'].includes(message.type)){
+        this.#voiceError(connection,room.id,'private_voice_only','This private pilot supports voice only');return;
+      }
+    }
     // Opt-in only; public legacy rooms keep their existing protocol.
     if (this.leaseRoomIds.has(room.id)) {
       const live = this.rooms.resolve(room.id);
@@ -467,6 +490,24 @@ export class RealtimeHub {
       roomId:room.id,...floor});
   }
 
+  #denyPrivate(connection){
+    if(connection.closed)return;
+    connection.closed=true;
+    try{this.#disconnect(connection)}finally{connection.ws.close(CLOSE.AUTH_FAILED,'Private room access unavailable')}
+  }
+
+  async #sweepPrivateAccess(){
+    if(this.privateSweeping)return;
+    this.privateSweeping=true;
+    try{
+      const checks=[];
+      for(const state of this.roomStates.values())for(const connection of state.connections.values()){
+        checks.push(Promise.resolve().then(()=>this.privateAccess.check(connection.privateReceipt)).then(ok=>{if(!ok)this.#denyPrivate(connection)}).catch(()=>this.#denyPrivate(connection)));
+      }
+      await Promise.all(checks);
+    }finally{this.privateSweeping=false}
+  }
+
   #sweepVoiceLeases() {
     try {this.rooms.assertReady?.()} catch {this.shutdown();return}
     for(const [roomId,state] of this.roomStates) {
@@ -697,6 +738,7 @@ export class RealtimeHub {
     clearInterval(this.heartbeat);
     clearInterval(this.playbackTimer);
     clearInterval(this.voiceLeaseTimer);
+    clearInterval(this.privateTimer);
     for (const state of this.roomStates.values()) {
       for (const connection of state.connections.values()) connection.ws.close(1013, 'Server reconnect required');
       state.locations.clear();
